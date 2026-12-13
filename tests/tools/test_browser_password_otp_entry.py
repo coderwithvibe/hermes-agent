@@ -49,7 +49,7 @@ def _allows_otp_entry(text: str) -> bool:
 
 def test_browser_exec_schema_allows_password_and_otp_entry():
     """browser_exec carries the vault note only when browser_vault is in the session."""
-    from model_tools import _apply_dynamic_schemas
+    from tools.schemas import _apply_dynamic_schemas
 
     def described(include_vault: bool) -> str:
         tools = [

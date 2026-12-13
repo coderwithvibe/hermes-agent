@@ -18,8 +18,11 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from agent.think_scrubber import THINK_TAG_NAMES
+from speech.elevenlabs_error import elevenlabs_api_failure
 from tools.tool_backend_helpers import resolve_openai_audio_api_key
 from tools.tts_tool import _get_provider, _load_tts_config
+from speech.synthesis.openai_compatible import (
+    DEFAULT_OPENAI_MODEL, _openai_extra_body, default_openai_voice, openai_tts_instructions)
 from speech.synthesis.plugins import _plugin_pcm_streaming_provider, _plugin_voice_kwargs
 from speech.synthesis.providers import DEFAULT_XAI_SAMPLE_RATE
 
@@ -242,11 +245,14 @@ class ElevenLabsStreamer(StreamingTTSProvider):
         client = _import_elevenlabs()(
             api_key=_resolve_key("ELEVENLABS_API_KEY", "elevenlabs"), **_elevenlabs_environment_kwargs(self.section),
         )
-        yield from client.text_to_speech.convert(
-            text=text, voice_id=self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
-            model_id=self.section.get("streaming_model_id",
-                                      self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID)),
-            output_format="pcm_24000")
+        try:
+            yield from client.text_to_speech.convert(
+                text=text, voice_id=self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+                model_id=self.section.get("streaming_model_id",
+                                          self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID)),
+                output_format="pcm_24000")
+        except Exception as exc:
+            raise elevenlabs_api_failure("ElevenLabs TTS", exc) from exc
 
 
 def _openai_config_api_key() -> str:
@@ -298,13 +304,15 @@ class OpenAIStreamer(StreamingTTSProvider):
     def stream(self, text: str) -> Iterator[bytes]:
         from openai import OpenAI
         from hermes_cli.config import get_env_value
+        base_url = self.section.get("base_url") or get_env_value("OPENAI_BASE_URL") or None
         client = OpenAI(
-            api_key=(self.section.get("api_key") or resolve_openai_audio_api_key()),
-            base_url=(self.section.get("base_url") or get_env_value("OPENAI_BASE_URL") or None))
-        from speech.synthesis.openai_compatible import _openai_extra_body
-        extra = {"extra_body": body} if (body := _openai_extra_body(self.section)) else {}
+            api_key=(self.section.get("api_key") or resolve_openai_audio_api_key()), base_url=base_url)
+        model = self.section.get("model", DEFAULT_OPENAI_MODEL)
+        extra: dict = {"extra_body": body} if (body := _openai_extra_body(self.section)) else {}
+        if instructions := openai_tts_instructions(self.section, model):
+            extra["instructions"] = instructions
         with client.audio.speech.with_streaming_response.create(
-            model=self.section.get("model", "gpt-4o-mini-tts"), voice=self.section.get("voice", "alloy"),
+            model=model, voice=self.section.get("voice") or default_openai_voice(model, base_url),
             input=text, response_format="pcm", **extra,
         ) as response:
             # Runs on the first next(), before any audio is yielded, so consumers reading
@@ -415,7 +423,7 @@ class XAIStreamer(StreamingTTSProvider):
     @staticmethod
     def available() -> bool:
         try:
-            from tools.xai_http import resolve_xai_http_credentials
+            from hermes_cli.auth_xai import resolve_xai_http_credentials  # health: allow PLC0415 -- inside the try: an auth failure reads as xAI unavailable
             # Same ordering as the sync path: the subscription OAuth bearer
             # authorizes but 403s on metered TTS, so an explicit key wins (#87045).
             return bool(str(resolve_xai_http_credentials(prefer_api_key=True).get("api_key") or "").strip())
@@ -483,7 +491,7 @@ class XAIStreamer(StreamingTTSProvider):
         import websockets
 
         from speech.synthesis.providers import DEFAULT_XAI_LANGUAGE, DEFAULT_XAI_VOICE_ID
-        from tools.xai_http import resolve_xai_http_credentials
+        from hermes_cli.auth_xai import resolve_xai_http_credentials  # health: allow PLC0415 -- call-time import keeps the auth stack off this module's import path
         api_key = str(resolve_xai_http_credentials(prefer_api_key=True).get("api_key") or "").strip()
         if not api_key:
             raise RuntimeError("No xAI credentials for streaming TTS")
